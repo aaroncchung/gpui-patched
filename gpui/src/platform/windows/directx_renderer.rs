@@ -57,17 +57,21 @@ pub(crate) struct DirectXRendererDevices {
     dxgi_device: Option<IDXGIDevice>,
 }
 
+struct PathIntermediateResources {
+    texture: ID3D11Texture2D,
+    srv: [Option<ID3D11ShaderResourceView>; 1],
+    msaa_texture: ID3D11Texture2D,
+    msaa_view: [Option<ID3D11RenderTargetView>; 1],
+}
+
 struct DirectXResources {
     // Direct3D rendering objects
     swap_chain: IDXGISwapChain1,
     render_target: ManuallyDrop<ID3D11Texture2D>,
     render_target_view: [Option<ID3D11RenderTargetView>; 1],
 
-    // Path intermediate textures (with MSAA)
-    path_intermediate_texture: ID3D11Texture2D,
-    path_intermediate_srv: [Option<ID3D11ShaderResourceView>; 1],
-    path_intermediate_msaa_texture: ID3D11Texture2D,
-    path_intermediate_msaa_view: [Option<ID3D11RenderTargetView>; 1],
+    // Path intermediate textures (with MSAA), allocated lazily on first path batch
+    path_intermediate: Option<PathIntermediateResources>,
 
     // Cached window size and viewport
     width: u32,
@@ -78,16 +82,17 @@ struct DirectXResources {
 struct DirectXRenderPipelines {
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
-    path_rasterization_pipeline: PipelineState<PathRasterizationSprite>,
-    path_sprite_pipeline: PipelineState<PathSprite>,
+    path_rasterization_pipeline: Option<PipelineState<PathRasterizationSprite>>,
+    path_sprite_pipeline: Option<PipelineState<PathSprite>>,
     underline_pipeline: PipelineState<Underline>,
     mono_sprites: PipelineState<MonochromeSprite>,
-    poly_sprites: PipelineState<PolychromeSprite>,
+    poly_sprites: Option<PipelineState<PolychromeSprite>>,
 }
 
 struct DirectXGlobalElements {
     global_params_buffer: [Option<ID3D11Buffer>; 1],
     sampler: [Option<ID3D11SamplerState>; 1],
+    rasterizer_state: ID3D11RasterizerState,
 }
 
 struct DirectComposition {
@@ -186,6 +191,9 @@ impl DirectXRenderer {
             }],
         )?;
         unsafe {
+            self.devices
+                .device_context
+                .RSSetState(&self.globals.rasterizer_state);
             self.devices.device_context.ClearRenderTargetView(
                 self.resources.render_target_view[0].as_ref().unwrap(),
                 &[0.0; 4],
@@ -204,6 +212,18 @@ impl DirectXRenderer {
     fn present(&mut self) -> Result<()> {
         let result = unsafe { self.resources.swap_chain.Present(0, DXGI_PRESENT(0)) };
         result.ok().context("Presenting swap chain failed")
+    }
+
+    pub(crate) fn trim(&mut self) {
+        self.resources.path_intermediate = None;
+        self.pipelines.trim(&self.devices.device);
+        unsafe {
+            self.devices.device_context.ClearState();
+            self.devices.device_context.Flush();
+            if let Ok(dxgi_device) = self.devices.device.cast::<IDXGIDevice3>() {
+                dxgi_device.Trim();
+            }
+        }
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) {
@@ -400,18 +420,20 @@ impl DirectXRenderer {
             return Ok(());
         }
 
+        let path_intermediate = self
+            .resources
+            .ensure_path_intermediate(&self.devices.device)?;
+
         // Clear intermediate MSAA texture
         unsafe {
             self.devices.device_context.ClearRenderTargetView(
-                self.resources.path_intermediate_msaa_view[0]
-                    .as_ref()
-                    .unwrap(),
+                path_intermediate.msaa_view[0].as_ref().unwrap(),
                 &[0.0; 4],
             );
             // Set intermediate MSAA texture as render target
             self.devices
                 .device_context
-                .OMSetRenderTargets(Some(&self.resources.path_intermediate_msaa_view), None);
+                .OMSetRenderTargets(Some(&path_intermediate.msaa_view), None);
         }
 
         // Collect all vertices and sprites for a single draw call
@@ -426,12 +448,15 @@ impl DirectXRenderer {
             }));
         }
 
-        self.pipelines.path_rasterization_pipeline.update_buffer(
+        let pipeline = self
+            .pipelines
+            .path_rasterization_pipeline(&self.devices.device)?;
+        pipeline.update_buffer(
             &self.devices.device,
             &self.devices.device_context,
             &vertices,
         )?;
-        self.pipelines.path_rasterization_pipeline.draw(
+        pipeline.draw(
             &self.devices.device_context,
             &self.resources.viewport,
             &self.globals.global_params_buffer,
@@ -440,12 +465,13 @@ impl DirectXRenderer {
             1,
         )?;
 
+        let path_intermediate = self.resources.path_intermediate.as_ref().unwrap();
         // Resolve MSAA to non-MSAA intermediate texture
         unsafe {
             self.devices.device_context.ResolveSubresource(
-                &self.resources.path_intermediate_texture,
+                &path_intermediate.texture,
                 0,
-                &self.resources.path_intermediate_msaa_texture,
+                &path_intermediate.msaa_texture,
                 0,
                 RENDER_TARGET_FORMAT,
             );
@@ -460,6 +486,9 @@ impl DirectXRenderer {
 
     fn draw_paths_from_intermediate(&mut self, paths: &[Path<ScaledPixels>]) -> Result<()> {
         let Some(first_path) = paths.first() else {
+            return Ok(());
+        };
+        let Some(path_intermediate) = self.resources.path_intermediate.as_ref() else {
             return Ok(());
         };
 
@@ -485,16 +514,17 @@ impl DirectXRenderer {
             vec![PathSprite { bounds }]
         };
 
-        self.pipelines.path_sprite_pipeline.update_buffer(
+        let pipeline = self.pipelines.path_sprite_pipeline(&self.devices.device)?;
+        pipeline.update_buffer(
             &self.devices.device,
             &self.devices.device_context,
             &sprites,
         )?;
 
         // Draw the sprites with the path texture
-        self.pipelines.path_sprite_pipeline.draw_with_texture(
+        pipeline.draw_with_texture(
             &self.devices.device_context,
-            &self.resources.path_intermediate_srv,
+            &path_intermediate.srv,
             &self.resources.viewport,
             &self.globals.global_params_buffer,
             &self.globals.sampler,
@@ -553,13 +583,14 @@ impl DirectXRenderer {
         if sprites.is_empty() {
             return Ok(());
         }
-        self.pipelines.poly_sprites.update_buffer(
+        let pipeline = self.pipelines.poly_sprites(&self.devices.device)?;
+        pipeline.update_buffer(
             &self.devices.device,
             &self.devices.device_context,
             sprites,
         )?;
         let texture_view = self.atlas.get_texture_view(texture_id);
-        self.pipelines.poly_sprites.draw_with_texture(
+        pipeline.draw_with_texture(
             &self.devices.device_context,
             &texture_view,
             &self.resources.viewport,
@@ -671,29 +702,39 @@ impl DirectXResources {
             )?
         };
 
-        let (
-            render_target,
-            render_target_view,
-            path_intermediate_texture,
-            path_intermediate_srv,
-            path_intermediate_msaa_texture,
-            path_intermediate_msaa_view,
-            viewport,
-        ) = create_resources(devices, &swap_chain, width, height)?;
+        let (render_target, render_target_view, viewport) =
+            create_resources(devices, &swap_chain, width, height)?;
         set_rasterizer_state(&devices.device, &devices.device_context)?;
 
         Ok(ManuallyDrop::new(Self {
             swap_chain,
             render_target,
             render_target_view,
-            path_intermediate_texture,
-            path_intermediate_msaa_texture,
-            path_intermediate_msaa_view,
-            path_intermediate_srv,
+            path_intermediate: None,
             viewport,
             width,
             height,
         }))
+    }
+
+    #[inline]
+    fn ensure_path_intermediate(
+        &mut self,
+        device: &ID3D11Device,
+    ) -> Result<&PathIntermediateResources> {
+        if self.path_intermediate.is_none() {
+            let (texture, srv) =
+                create_path_intermediate_texture(device, self.width, self.height)?;
+            let (msaa_texture, msaa_view) =
+                create_path_intermediate_msaa_texture_and_view(device, self.width, self.height)?;
+            self.path_intermediate = Some(PathIntermediateResources {
+                texture,
+                srv,
+                msaa_texture,
+                msaa_view,
+            });
+        }
+        Ok(self.path_intermediate.as_ref().unwrap())
     }
 
     #[inline]
@@ -703,21 +744,11 @@ impl DirectXResources {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        let (
-            render_target,
-            render_target_view,
-            path_intermediate_texture,
-            path_intermediate_srv,
-            path_intermediate_msaa_texture,
-            path_intermediate_msaa_view,
-            viewport,
-        ) = create_resources(devices, &self.swap_chain, width, height)?;
+        let (render_target, render_target_view, viewport) =
+            create_resources(devices, &self.swap_chain, width, height)?;
         self.render_target = render_target;
         self.render_target_view = render_target_view;
-        self.path_intermediate_texture = path_intermediate_texture;
-        self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
-        self.path_intermediate_msaa_view = path_intermediate_msaa_view;
-        self.path_intermediate_srv = path_intermediate_srv;
+        self.path_intermediate = None;
         self.viewport = viewport;
         Ok(())
     }
@@ -739,20 +770,6 @@ impl DirectXRenderPipelines {
             64,
             create_blend_state(device)?,
         )?;
-        let path_rasterization_pipeline = PipelineState::new(
-            device,
-            "path_rasterization_pipeline",
-            ShaderModule::PathRasterization,
-            32,
-            create_blend_state_for_path_rasterization(device)?,
-        )?;
-        let path_sprite_pipeline = PipelineState::new(
-            device,
-            "path_sprite_pipeline",
-            ShaderModule::PathSprite,
-            4,
-            create_blend_state_for_path_sprite(device)?,
-        )?;
         let underline_pipeline = PipelineState::new(
             device,
             "underline_pipeline",
@@ -767,23 +784,74 @@ impl DirectXRenderPipelines {
             512,
             create_blend_state(device)?,
         )?;
-        let poly_sprites = PipelineState::new(
-            device,
-            "polychrome_sprite_pipeline",
-            ShaderModule::PolychromeSprite,
-            16,
-            create_blend_state(device)?,
-        )?;
 
         Ok(Self {
             shadow_pipeline,
             quad_pipeline,
-            path_rasterization_pipeline,
-            path_sprite_pipeline,
+            path_rasterization_pipeline: None,
+            path_sprite_pipeline: None,
             underline_pipeline,
             mono_sprites,
-            poly_sprites,
+            poly_sprites: None,
         })
+    }
+
+    fn path_rasterization_pipeline(
+        &mut self,
+        device: &ID3D11Device,
+    ) -> Result<&mut PipelineState<PathRasterizationSprite>> {
+        if self.path_rasterization_pipeline.is_none() {
+            self.path_rasterization_pipeline = Some(PipelineState::new(
+                device,
+                "path_rasterization_pipeline",
+                ShaderModule::PathRasterization,
+                32,
+                create_blend_state_for_path_rasterization(device)?,
+            )?);
+        }
+        Ok(self.path_rasterization_pipeline.as_mut().unwrap())
+    }
+
+    fn path_sprite_pipeline(
+        &mut self,
+        device: &ID3D11Device,
+    ) -> Result<&mut PipelineState<PathSprite>> {
+        if self.path_sprite_pipeline.is_none() {
+            self.path_sprite_pipeline = Some(PipelineState::new(
+                device,
+                "path_sprite_pipeline",
+                ShaderModule::PathSprite,
+                4,
+                create_blend_state_for_path_sprite(device)?,
+            )?);
+        }
+        Ok(self.path_sprite_pipeline.as_mut().unwrap())
+    }
+
+    fn poly_sprites(
+        &mut self,
+        device: &ID3D11Device,
+    ) -> Result<&mut PipelineState<PolychromeSprite>> {
+        if self.poly_sprites.is_none() {
+            self.poly_sprites = Some(PipelineState::new(
+                device,
+                "polychrome_sprite_pipeline",
+                ShaderModule::PolychromeSprite,
+                16,
+                create_blend_state(device)?,
+            )?);
+        }
+        Ok(self.poly_sprites.as_mut().unwrap())
+    }
+
+    fn trim(&mut self, device: &ID3D11Device) {
+        self.shadow_pipeline.shrink_if_oversized(device);
+        self.quad_pipeline.shrink_if_oversized(device);
+        self.underline_pipeline.shrink_if_oversized(device);
+        self.mono_sprites.shrink_if_oversized(device);
+        self.path_rasterization_pipeline = None;
+        self.path_sprite_pipeline = None;
+        self.poly_sprites = None;
     }
 }
 
@@ -843,9 +911,12 @@ impl DirectXGlobalElements {
             [output]
         };
 
+        let rasterizer_state = create_rasterizer_state(device)?;
+
         Ok(Self {
             global_params_buffer,
             sampler,
+            rasterizer_state,
         })
     }
 }
@@ -865,6 +936,7 @@ struct PipelineState<T> {
     fragment: ID3D11PixelShader,
     buffer: ID3D11Buffer,
     buffer_size: usize,
+    initial_buffer_size: usize,
     view: [Option<ID3D11ShaderResourceView>; 1],
     blend_state: ID3D11BlendState,
     _marker: std::marker::PhantomData<T>,
@@ -895,10 +967,25 @@ impl<T> PipelineState<T> {
             fragment,
             buffer,
             buffer_size,
+            initial_buffer_size: buffer_size,
             view,
             blend_state,
             _marker: std::marker::PhantomData,
         })
+    }
+
+    fn shrink_if_oversized(&mut self, device: &ID3D11Device) {
+        if self.buffer_size > self.initial_buffer_size.saturating_mul(2) {
+            if let Ok(buffer) =
+                create_buffer(device, std::mem::size_of::<T>(), self.initial_buffer_size)
+            {
+                if let Ok(view) = create_buffer_view(device, &buffer) {
+                    self.buffer = buffer;
+                    self.view = view;
+                    self.buffer_size = self.initial_buffer_size;
+                }
+            }
+        }
     }
 
     fn update_buffer(
@@ -1084,28 +1171,12 @@ fn create_resources(
 ) -> Result<(
     ManuallyDrop<ID3D11Texture2D>,
     [Option<ID3D11RenderTargetView>; 1],
-    ID3D11Texture2D,
-    [Option<ID3D11ShaderResourceView>; 1],
-    ID3D11Texture2D,
-    [Option<ID3D11RenderTargetView>; 1],
     [D3D11_VIEWPORT; 1],
 )> {
     let (render_target, render_target_view) =
         create_render_target_and_its_view(swap_chain, &devices.device)?;
-    let (path_intermediate_texture, path_intermediate_srv) =
-        create_path_intermediate_texture(&devices.device, width, height)?;
-    let (path_intermediate_msaa_texture, path_intermediate_msaa_view) =
-        create_path_intermediate_msaa_texture_and_view(&devices.device, width, height)?;
     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
-    Ok((
-        render_target,
-        render_target_view,
-        path_intermediate_texture,
-        path_intermediate_srv,
-        path_intermediate_msaa_texture,
-        path_intermediate_msaa_view,
-        viewport,
-    ))
+    Ok((render_target, render_target_view, viewport))
 }
 
 #[inline]
@@ -1208,7 +1279,7 @@ fn set_viewport(
 }
 
 #[inline]
-fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -1221,11 +1292,16 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
-    let rasterizer_state = unsafe {
+    unsafe {
         let mut state = None;
         device.CreateRasterizerState(&desc, Some(&mut state))?;
-        state.unwrap()
-    };
+        Ok(state.unwrap())
+    }
+}
+
+#[inline]
+fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+    let rasterizer_state = create_rasterizer_state(device)?;
     unsafe { device_context.RSSetState(&rasterizer_state) };
     Ok(())
 }
@@ -1386,7 +1462,7 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
     Ok(())
 }
 
-const BUFFER_COUNT: usize = 3;
+const BUFFER_COUNT: usize = 2;
 
 pub(crate) mod shader_resources {
     use anyhow::Result;

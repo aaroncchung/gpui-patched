@@ -348,7 +348,7 @@ impl InputState {
         let _subscriptions = vec![
             // Observe the blink cursor to repaint the view when it changes.
             cx.observe(&blink_cursor, |_, _, cx| cx.notify()),
-            // Blink the cursor when the window is active, pause when it's not.
+            // Blink the cursor when the window is active, stop when it's not.
             cx.observe_window_activation(window, |input, window, cx| {
                 if window.is_window_active() {
                     let focus_handle = input.focus_handle.clone();
@@ -357,6 +357,10 @@ impl InputState {
                             blink_cursor.start(cx);
                         });
                     }
+                } else {
+                    input.blink_cursor.update(cx, |blink_cursor, cx| {
+                        blink_cursor.stop(cx);
+                    });
                 }
             }),
             cx.on_focus(&focus_handle, window, Self::on_focus),
@@ -824,9 +828,11 @@ impl InputState {
     /// Focus the input field.
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window);
-        self.blink_cursor.update(cx, |cursor, cx| {
-            cursor.start(cx);
-        });
+        if window.is_window_active() {
+            self.blink_cursor.update(cx, |cursor, cx| {
+                cursor.start(cx);
+            });
+        }
     }
 
     pub(super) fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -1033,7 +1039,9 @@ impl InputState {
             self.select_to(self.previous_boundary(self.cursor()), cx)
         }
         self.replace_text_in_range(None, "", window, cx);
-        self.pause_blink_cursor(cx);
+        if self.focus_handle.is_focused(window) && window.is_window_active() {
+            self.pause_blink_cursor(cx);
+        }
     }
 
     pub(super) fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
@@ -1041,7 +1049,9 @@ impl InputState {
             self.select_to(self.next_boundary(self.cursor()), cx)
         }
         self.replace_text_in_range(None, "", window, cx);
-        self.pause_blink_cursor(cx);
+        if self.focus_handle.is_focused(window) && window.is_window_active() {
+            self.pause_blink_cursor(cx);
+        }
     }
 
     pub(super) fn delete_to_beginning_of_line(
@@ -1052,7 +1062,9 @@ impl InputState {
     ) {
         if !self.selected_range.is_empty() {
             self.replace_text_in_range(None, "", window, cx);
+            if self.focus_handle.is_focused(window) && window.is_window_active() {
             self.pause_blink_cursor(cx);
+        }
             return;
         }
 
@@ -1066,7 +1078,9 @@ impl InputState {
             window,
             cx,
         );
-        self.pause_blink_cursor(cx);
+        if self.focus_handle.is_focused(window) && window.is_window_active() {
+            self.pause_blink_cursor(cx);
+        }
     }
 
     pub(super) fn delete_to_end_of_line(
@@ -1077,7 +1091,9 @@ impl InputState {
     ) {
         if !self.selected_range.is_empty() {
             self.replace_text_in_range(None, "", window, cx);
+            if self.focus_handle.is_focused(window) && window.is_window_active() {
             self.pause_blink_cursor(cx);
+        }
             return;
         }
 
@@ -1091,7 +1107,9 @@ impl InputState {
             window,
             cx,
         );
-        self.pause_blink_cursor(cx);
+        if self.focus_handle.is_focused(window) && window.is_window_active() {
+            self.pause_blink_cursor(cx);
+        }
     }
 
     pub(super) fn delete_previous_word(
@@ -1102,7 +1120,9 @@ impl InputState {
     ) {
         if !self.selected_range.is_empty() {
             self.replace_text_in_range(None, "", window, cx);
+            if self.focus_handle.is_focused(window) && window.is_window_active() {
             self.pause_blink_cursor(cx);
+        }
             return;
         }
 
@@ -1113,7 +1133,9 @@ impl InputState {
             window,
             cx,
         );
-        self.pause_blink_cursor(cx);
+        if self.focus_handle.is_focused(window) && window.is_window_active() {
+            self.pause_blink_cursor(cx);
+        }
     }
 
     pub(super) fn delete_next_word(
@@ -1124,7 +1146,9 @@ impl InputState {
     ) {
         if !self.selected_range.is_empty() {
             self.replace_text_in_range(None, "", window, cx);
+            if self.focus_handle.is_focused(window) && window.is_window_active() {
             self.pause_blink_cursor(cx);
+        }
             return;
         }
 
@@ -1135,7 +1159,9 @@ impl InputState {
             window,
             cx,
         );
-        self.pause_blink_cursor(cx);
+        if self.focus_handle.is_focused(window) && window.is_window_active() {
+            self.pause_blink_cursor(cx);
+        }
     }
 
     pub(super) fn enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
@@ -1159,7 +1185,9 @@ impl InputState {
             // Add newline and indent
             let new_line_text = format!("\n{}", indent);
             self.replace_text_in_range_silent(None, &new_line_text, window, cx);
+            if self.focus_handle.is_focused(window) && window.is_window_active() {
             self.pause_blink_cursor(cx);
+        }
         } else {
             // Single line input, just emit the event (e.g.: In a dialog to confirm).
             cx.propagate();
@@ -1696,10 +1724,12 @@ impl InputState {
             && window.is_window_active()
     }
 
-    fn on_focus(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.blink_cursor.update(cx, |cursor, cx| {
-            cursor.start(cx);
-        });
+    fn on_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() {
+            self.blink_cursor.update(cx, |cursor, cx| {
+                cursor.start(cx);
+            });
+        }
         cx.emit(InputEvent::Focus);
     }
 
@@ -1731,8 +1761,15 @@ impl InputState {
         });
     }
 
-    pub(super) fn on_key_down(&mut self, _: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.pause_blink_cursor(cx);
+    pub(super) fn on_key_down(
+        &mut self,
+        _: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_handle.is_focused(window) && window.is_window_active() {
+            self.pause_blink_cursor(cx);
+        }
     }
 
     pub(super) fn on_drag_move(
@@ -1955,7 +1992,9 @@ impl EntityInputHandler for InputState {
             return;
         }
 
-        self.pause_blink_cursor(cx);
+        if self.focus_handle.is_focused(window) && window.is_window_active() {
+            self.pause_blink_cursor(cx);
+        }
 
         let range = range_utf16
             .as_ref()

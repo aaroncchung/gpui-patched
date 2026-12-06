@@ -103,9 +103,10 @@ impl Arena {
         self.valid.set(false);
         self.valid = Rc::new(Cell::new(true));
         self.elements.clear();
-        for chunk_index in 0..=self.current_chunk_index {
-            self.chunks[chunk_index].reset();
+        if self.chunks.len() > 1 {
+            self.chunks.truncate(1);
         }
+        self.chunks[0].reset();
         self.current_chunk_index = 0;
     }
 

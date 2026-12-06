@@ -95,6 +95,7 @@ struct WindowInvalidatorInner {
     pub dirty: bool,
     pub draw_phase: DrawPhase,
     pub dirty_views: FxHashSet<EntityId>,
+    pub wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -103,13 +104,23 @@ pub(crate) struct WindowInvalidator {
 }
 
 impl WindowInvalidator {
-    pub fn new() -> Self {
+    pub fn new(wakeup: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        if let Some(ref wake) = wakeup {
+            wake();
+        }
         WindowInvalidator {
             inner: Rc::new(RefCell::new(WindowInvalidatorInner {
                 dirty: true,
                 draw_phase: DrawPhase::None,
                 dirty_views: FxHashSet::default(),
+                wakeup,
             })),
+        }
+    }
+
+    pub fn wake(&self) {
+        if let Some(ref wake) = self.inner.borrow().wakeup {
+            wake();
         }
     }
 
@@ -118,6 +129,11 @@ impl WindowInvalidator {
         inner.dirty_views.insert(entity);
         if inner.draw_phase == DrawPhase::None {
             inner.dirty = true;
+            let wake = inner.wakeup.clone();
+            drop(inner);
+            if let Some(wake) = wake {
+                wake();
+            }
             cx.push_effect(Effect::Notify { emitter: entity });
             true
         } else {
@@ -130,7 +146,14 @@ impl WindowInvalidator {
     }
 
     pub fn set_dirty(&self, dirty: bool) {
-        self.inner.borrow_mut().dirty = dirty
+        let wake = {
+            let mut inner = self.inner.borrow_mut();
+            inner.dirty = dirty;
+            if dirty { inner.wakeup.clone() } else { None }
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
     }
 
     pub fn set_phase(&self, phase: DrawPhase) {
@@ -986,7 +1009,7 @@ impl Window {
         let scale_factor = platform_window.scale_factor();
         let appearance = platform_window.appearance();
         let text_system = Arc::new(WindowTextSystem::new(cx.text_system().clone()));
-        let invalidator = WindowInvalidator::new();
+        let invalidator = WindowInvalidator::new(platform_window.frame_wakeup_fn());
         let active = Rc::new(Cell::new(platform_window.is_active()));
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
@@ -1018,28 +1041,35 @@ impl Window {
         platform_window.on_request_frame(Box::new({
             let mut cx = cx.to_async();
             let invalidator = invalidator.clone();
+            #[cfg(target_os = "macos")]
             let active = active.clone();
             let needs_present = needs_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
+            #[cfg(target_os = "macos")]
             let last_input_timestamp = last_input_timestamp.clone();
             move |request_frame_options| {
-                let next_frame_callbacks = next_frame_callbacks.take();
-                if !next_frame_callbacks.is_empty() {
+                let callbacks = next_frame_callbacks.take();
+                if !callbacks.is_empty() {
                     handle
                         .update(&mut cx, |_, window, cx| {
-                            for callback in next_frame_callbacks {
+                            for callback in callbacks {
                                 callback(window, cx);
                             }
                         })
                         .log_err();
                 }
 
-                // Keep presenting the current scene for 1 extra second since the
-                // last input to prevent the display from underclocking the refresh rate.
-                let needs_present = request_frame_options.require_presentation
+                // On macOS ProMotion displays, keep presenting for 1 extra second
+                // after input to avoid refresh rate underclocking.
+                #[cfg(target_os = "macos")]
+                let keep_presenting = active.get()
+                    && last_input_timestamp.get().elapsed() < Duration::from_secs(1);
+                #[cfg(not(target_os = "macos"))]
+                let keep_presenting = false;
+
+                let should_present = request_frame_options.require_presentation
                     || needs_present.get()
-                    || (active.get()
-                        && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
+                    || keep_presenting;
 
                 if invalidator.is_dirty() || request_frame_options.force_render {
                     measure("frame duration", || {
@@ -1052,7 +1082,7 @@ impl Window {
                             })
                             .log_err();
                     })
-                } else if needs_present {
+                } else if should_present {
                     handle
                         .update(&mut cx, |_, window, _| window.present())
                         .log_err();
@@ -1063,6 +1093,13 @@ impl Window {
                         window.complete_frame();
                     })
                     .log_err();
+
+                if invalidator.is_dirty()
+                    || needs_present.get()
+                    || !next_frame_callbacks.borrow().is_empty()
+                {
+                    invalidator.wake();
+                }
             }
         }));
         platform_window.on_resize(Box::new({
@@ -1643,6 +1680,7 @@ impl Window {
     /// Schedule the given closure to be run directly after the current frame is rendered.
     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
+        self.invalidator.wake();
     }
 
     /// Schedule a frame to be drawn on the next animation frame.

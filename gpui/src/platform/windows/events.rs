@@ -28,6 +28,8 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+pub(crate) const IDLE_TRIM_TIMER_ID: usize = 2;
+pub(crate) const IDLE_TRIM_DELAY_MS: u32 = 1000;
 const AUTO_HIDE_TASKBAR_THICKNESS_PX: i32 = 1;
 
 impl WindowsWindowInner {
@@ -174,6 +176,7 @@ impl WindowsWindowInner {
         // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
         if wparam.0 == SIZE_MINIMIZED as usize {
             lock.restore_from_minimized = lock.callbacks.request_frame.take();
+            lock.renderer.trim();
             return Some(0);
         }
 
@@ -244,6 +247,20 @@ impl WindowsWindowInner {
                 runnable.run();
             }
             self.handle_paint_msg(handle)
+        } else if wparam.0 == IDLE_TRIM_TIMER_ID {
+            let mut lock = self.state.borrow_mut();
+            let idle_ready = lock
+                .last_draw
+                .map(|t| t.elapsed() >= std::time::Duration::from_millis(IDLE_TRIM_DELAY_MS as u64))
+                .unwrap_or(true);
+            if idle_ready {
+                lock.idle_trim_timer_armed = false;
+                unsafe {
+                    let _ = KillTimer(Some(handle), IDLE_TRIM_TIMER_ID);
+                }
+                lock.renderer.trim();
+            }
+            Some(0)
         } else {
             None
         }
@@ -752,6 +769,9 @@ impl WindowsWindowInner {
         self.executor
             .spawn(async move {
                 let mut lock = this.state.borrow_mut();
+                if !activated {
+                    lock.renderer.trim();
+                }
                 if let Some(mut func) = lock.callbacks.active_status_change.take() {
                     drop(lock);
                     func(activated);

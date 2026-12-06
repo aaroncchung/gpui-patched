@@ -58,6 +58,8 @@ pub struct WindowsWindowState {
     fullscreen: Option<StyleAndBounds>,
     initial_placement: Option<WindowOpenStatus>,
     hwnd: HWND,
+    pub(crate) idle_trim_timer_armed: bool,
+    pub(crate) last_draw: Option<Instant>,
 }
 
 pub(crate) struct WindowsWindowInner {
@@ -74,6 +76,7 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) validation_number: usize,
     pub(crate) main_receiver: flume::Receiver<Runnable>,
     pub(crate) platform_window_handle: HWND,
+    pub(crate) vsync_wakeup: Arc<VSyncWakeup>,
 }
 
 impl WindowsWindowState {
@@ -143,6 +146,8 @@ impl WindowsWindowState {
             fullscreen,
             initial_placement,
             hwnd,
+            idle_trim_timer_armed: false,
+            last_draw: None,
         })
     }
 
@@ -231,6 +236,7 @@ impl WindowsWindowInner {
             validation_number: context.validation_number,
             main_receiver: context.main_receiver.clone(),
             platform_window_handle: context.platform_window_handle,
+            vsync_wakeup: context.vsync_wakeup.clone(),
             system_settings: RefCell::new(WindowsSystemSettings::new(context.display)),
         }))
     }
@@ -356,6 +362,7 @@ struct WindowCreateContext {
     appearance: WindowAppearance,
     disable_direct_composition: bool,
     directx_devices: DirectXDevices,
+    vsync_wakeup: Arc<VSyncWakeup>,
 }
 
 impl WindowsWindow {
@@ -375,6 +382,7 @@ impl WindowsWindow {
             platform_window_handle,
             disable_direct_composition,
             directx_devices,
+            vsync_wakeup,
         } = creation_info;
         register_window_class(icon);
         let hide_title_bar = params
@@ -435,6 +443,7 @@ impl WindowsWindow {
             appearance,
             disable_direct_composition,
             directx_devices,
+            vsync_wakeup,
         };
         let creation_result = unsafe {
             CreateWindowExW(
@@ -578,10 +587,10 @@ impl PlatformWindow for WindowsWindow {
         let scale_factor = self.scale_factor();
         let point = unsafe {
             let mut point: POINT = std::mem::zeroed();
-            GetCursorPos(&mut point)
-                .context("unable to get cursor position")
-                .log_err();
-            ScreenToClient(self.0.hwnd, &mut point).ok().log_err();
+            if let Err(err) = GetCursorPos(&mut point) {
+                log::debug!("unable to get cursor position: {err}");
+            }
+            let _ = ScreenToClient(self.0.hwnd, &mut point);
             point
         };
         logical_point(point.x as f32, point.y as f32, scale_factor)
@@ -842,7 +851,22 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.0.state.borrow_mut().renderer.draw(scene).log_err();
+        let mut lock = self.0.state.borrow_mut();
+        lock.renderer.draw(scene).log_err();
+        lock.last_draw = Some(Instant::now());
+        if !lock.idle_trim_timer_armed {
+            lock.idle_trim_timer_armed = true;
+            let hwnd = self.0.hwnd;
+            drop(lock);
+            unsafe {
+                let _ = SetTimer(Some(hwnd), IDLE_TRIM_TIMER_ID, IDLE_TRIM_DELAY_MS, None);
+            }
+        }
+    }
+
+    fn frame_wakeup_fn(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let wakeup = self.0.vsync_wakeup.clone();
+        Some(Arc::new(move || wakeup.wake()))
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

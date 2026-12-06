@@ -150,9 +150,15 @@ impl DirectXAtlasState {
         min_size: Size<DevicePixels>,
         kind: AtlasTextureKind,
     ) -> Option<&mut DirectXAtlasTexture> {
-        const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
-            width: DevicePixels(1024),
-            height: DevicePixels(1024),
+        let default_atlas_size: Size<DevicePixels> = match kind {
+            AtlasTextureKind::Monochrome => Size {
+                width: DevicePixels(1024),
+                height: DevicePixels(1024),
+            },
+            AtlasTextureKind::Polychrome => Size {
+                width: DevicePixels(512),
+                height: DevicePixels(512),
+            },
         };
         // Max texture size for DirectX. See:
         // https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-resources-limits
@@ -160,7 +166,7 @@ impl DirectXAtlasState {
             width: DevicePixels(16384),
             height: DevicePixels(16384),
         };
-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+        let size = min_size.min(&MAX_ATLAS_SIZE).max(&default_atlas_size);
         let pixel_format;
         let bind_flag;
         let bytes_per_pixel;

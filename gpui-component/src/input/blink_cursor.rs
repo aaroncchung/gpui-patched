@@ -36,8 +36,13 @@ impl BlinkCursor {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
-        self.epoch = 0;
-        cx.notify();
+        self.epoch = self.epoch.wrapping_add(1);
+        self.paused = false;
+        self._task = Task::ready(());
+        if self.visible {
+            self.visible = false;
+            cx.notify();
+        }
     }
 
     fn next_epoch(&mut self) -> usize {

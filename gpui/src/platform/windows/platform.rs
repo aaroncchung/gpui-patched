@@ -12,7 +12,7 @@ use anyhow::{Context as _, Result, anyhow};
 use async_task::Runnable;
 use futures::channel::oneshot::{self, Receiver};
 use itertools::Itertools;
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, RwLock};
 use smallvec::SmallVec;
 use windows::{
     UI::ViewManagement::UISettings,
@@ -28,9 +28,51 @@ use windows::{
 
 use crate::*;
 
+pub(crate) struct VSyncWakeup {
+    state: Mutex<(bool, bool)>, // (requested, shutdown)
+    cvar: Condvar,
+}
+
+impl VSyncWakeup {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new((true, false)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn wake(&self) {
+        let mut s = self.state.lock();
+        if !s.0 {
+            s.0 = true;
+            self.cvar.notify_one();
+        }
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let mut s = self.state.lock();
+        s.1 = true;
+        self.cvar.notify_one();
+    }
+
+    /// Parks until a frame is requested or shutdown occurs. Returns `false` on shutdown.
+    pub(crate) fn wait_until_requested(&self) -> bool {
+        let mut s = self.state.lock();
+        while !s.0 && !s.1 {
+            self.cvar.wait(&mut s);
+        }
+        if s.1 {
+            return false;
+        }
+        s.0 = false;
+        true
+    }
+}
+
 pub(crate) struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
     raw_window_handles: Arc<RwLock<SmallVec<[SafeHwnd; 4]>>>,
+    vsync_wakeup: Arc<VSyncWakeup>,
     // The below members will never change throughout the entire lifecycle of the app.
     icon: HICON,
     background_executor: BackgroundExecutor,
@@ -146,11 +188,13 @@ impl WindowsPlatform {
         };
         let icon = load_icon().unwrap_or_default();
         let windows_version = WindowsVersion::new().context("Error retrieve windows version")?;
+        let vsync_wakeup = Arc::new(VSyncWakeup::new());
 
         Ok(Self {
             inner,
             handle,
             raw_window_handles,
+            vsync_wakeup,
             icon,
             background_executor,
             foreground_executor,
@@ -191,6 +235,7 @@ impl WindowsPlatform {
             platform_window_handle: self.handle,
             disable_direct_composition: self.disable_direct_composition,
             directx_devices: (*self.inner.state.borrow().directx_devices).clone(),
+            vsync_wakeup: self.vsync_wakeup.clone(),
         }
     }
 
@@ -243,11 +288,12 @@ impl WindowsPlatform {
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
         let text_system = Arc::downgrade(&self.text_system);
+        let vsync_wakeup = self.vsync_wakeup.clone();
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
-                loop {
+                while vsync_wakeup.wait_until_requested() {
                     vsync_provider.wait_for_vsync();
                     if check_device_lost(&directx_device.device) {
                         handle_gpu_device_lost(
@@ -798,6 +844,7 @@ impl WindowsPlatformInner {
 
 impl Drop for WindowsPlatform {
     fn drop(&mut self) {
+        self.vsync_wakeup.shutdown();
         unsafe {
             DestroyWindow(self.handle)
                 .context("Destroying platform window")
@@ -826,6 +873,7 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) platform_window_handle: HWND,
     pub(crate) disable_direct_composition: bool,
     pub(crate) directx_devices: DirectXDevices,
+    pub(crate) vsync_wakeup: Arc<VSyncWakeup>,
 }
 
 struct PlatformWindowCreateContext {
