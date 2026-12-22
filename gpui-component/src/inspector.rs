@@ -483,7 +483,9 @@ fn render_inspector(
     let inspector_element_id = inspector.active_element_id();
     let source_location =
         inspector_element_id.map(|id| SharedString::new(format!("{}", id.path.source_location)));
-    let element_global_id = inspector_element_id.map(|id| format!("{}", id.path.global_id));
+    let element_global_id = inspector_element_id
+        .and_then(|id| id.path.global_id.as_ref())
+        .map(|global_id| format!("{global_id}"));
 
     v_flex()
         .id("inspector")

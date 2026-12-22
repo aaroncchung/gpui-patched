@@ -36,12 +36,13 @@ use crate::{
     FocusHandle, InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window,
     util::FluentBuilder,
 };
-use derive_more::{Deref, DerefMut};
-pub(crate) use smallvec::SmallVec;
+use collections::FxHasher;
 use std::{
     any::{Any, type_name},
     fmt::{self, Debug, Display},
+    hash::{Hash, Hasher},
     mem, panic,
+    rc::Rc,
 };
 
 /// Implemented by types that participate in laying out and painting the contents of a window.
@@ -272,18 +273,95 @@ impl<C: RenderOnce> IntoElement for Component<C> {
 }
 
 /// A globally unique identifier for an element, used to track state across frames.
-#[derive(Deref, DerefMut, Default, Debug, Eq, PartialEq, Hash)]
-pub struct GlobalElementId(pub(crate) SmallVec<[ElementId; 32]>);
+///
+/// Shares its parent's path and keeps its hash, so making, moving and looking up an id costs the
+/// same however deep the element is.
+#[derive(Clone, Debug)]
+pub struct GlobalElementId(Rc<ElementPath>);
+
+#[derive(Debug)]
+struct ElementPath {
+    parent: Option<GlobalElementId>,
+    id: ElementId,
+    hash: u64,
+}
+
+impl GlobalElementId {
+    fn new(parent: Option<GlobalElementId>, id: ElementId) -> Self {
+        let mut hasher = FxHasher::default();
+        if let Some(parent) = &parent {
+            hasher.write_u64(parent.0.hash);
+        }
+        id.hash(&mut hasher);
+        let hash = hasher.finish();
+        Self(Rc::new(ElementPath { parent, id, hash }))
+    }
+}
+
+impl PartialEq for GlobalElementId {
+    fn eq(&self, other: &Self) -> bool {
+        let (mut a, mut b) = (self, other);
+        loop {
+            if Rc::ptr_eq(&a.0, &b.0) {
+                return true;
+            }
+            if a.0.hash != b.0.hash || a.0.id != b.0.id {
+                return false;
+            }
+            match (&a.0.parent, &b.0.parent) {
+                (Some(next_a), Some(next_b)) => (a, b) = (next_a, next_b),
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
+    }
+}
+
+impl Eq for GlobalElementId {}
+
+impl Hash for GlobalElementId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0.hash);
+    }
+}
 
 impl Display for GlobalElementId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, element_id) in self.0.iter().enumerate() {
-            if i > 0 {
-                write!(f, ".")?;
-            }
-            write!(f, "{}", element_id)?;
+        if let Some(parent) = &self.0.parent {
+            write!(f, "{parent}.")?;
         }
-        Ok(())
+        write!(f, "{}", self.0.id)
+    }
+}
+
+/// The ids of the elements being drawn, outermost first.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ElementIdStack(Option<GlobalElementId>);
+
+impl ElementIdStack {
+    pub(crate) fn push(&mut self, id: ElementId) -> GlobalElementId {
+        let global_id = GlobalElementId::new(self.0.take(), id);
+        self.0 = Some(global_id.clone());
+        global_id
+    }
+
+    /// Re-enters an element whose id was made in an earlier phase of the same frame.
+    fn enter(&mut self, global_id: &GlobalElementId) {
+        debug_assert_eq!(self.0, global_id.0.parent);
+        self.0 = Some(global_id.clone());
+    }
+
+    pub(crate) fn pop(&mut self) {
+        self.0 = self.0.take().and_then(|id| id.0.parent.clone());
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    pub(crate) fn current(&self) -> Option<GlobalElementId> {
+        self.0.clone()
     }
 }
 
@@ -351,17 +429,17 @@ impl<E: Element> Drawable<E> {
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId {
         match mem::take(&mut self.phase) {
             ElementDrawPhase::Start => {
-                let global_id = self.element.id().map(|element_id| {
-                    window.element_id_stack.push(element_id);
-                    GlobalElementId(window.element_id_stack.clone())
-                });
+                let global_id = self
+                    .element
+                    .id()
+                    .map(|element_id| window.element_id_stack.push(element_id));
 
                 let inspector_id;
                 #[cfg(any(feature = "inspector", debug_assertions))]
                 {
                     inspector_id = self.element.source_location().map(|source| {
                         let path = crate::InspectorElementPath {
-                            global_id: GlobalElementId(window.element_id_stack.clone()),
+                            global_id: window.element_id_stack.current(),
                             source_location: source,
                         };
                         window.build_inspector_element_id(path)
@@ -410,9 +488,8 @@ impl<E: Element> Drawable<E> {
                 mut request_layout,
                 ..
             } => {
-                if let Some(element_id) = self.element.id() {
-                    window.element_id_stack.push(element_id);
-                    debug_assert_eq!(global_id.as_ref().unwrap().0, window.element_id_stack);
+                if let Some(global_id) = &global_id {
+                    window.element_id_stack.enter(global_id);
                 }
 
                 let bounds = window.layout_bounds(layout_id);
@@ -459,9 +536,8 @@ impl<E: Element> Drawable<E> {
                 mut prepaint,
                 ..
             } => {
-                if let Some(element_id) = self.element.id() {
-                    window.element_id_stack.push(element_id);
-                    debug_assert_eq!(global_id.as_ref().unwrap().0, window.element_id_stack);
+                if let Some(global_id) = &global_id {
+                    window.element_id_stack.enter(global_id);
                 }
 
                 window.next_frame.dispatch_tree.set_active_node(node_id);

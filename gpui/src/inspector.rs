@@ -30,7 +30,7 @@ mod conditional {
     pub struct InspectorElementPath {
         /// The path to the nearest ancestor element that has an `ElementId`.
         #[cfg(any(feature = "inspector", debug_assertions))]
-        pub global_id: crate::GlobalElementId,
+        pub global_id: Option<crate::GlobalElementId>,
         /// Source location where this element was constructed.
         #[cfg(any(feature = "inspector", debug_assertions))]
         pub source_location: &'static std::panic::Location<'static>,
@@ -39,7 +39,7 @@ mod conditional {
     impl Clone for InspectorElementPath {
         fn clone(&self) -> Self {
             Self {
-                global_id: crate::GlobalElementId(self.global_id.0.clone()),
+                global_id: self.global_id.clone(),
                 source_location: self.source_location,
             }
         }
